@@ -3,7 +3,10 @@
 //! Metal baseline JPEG entropy submission and bounded host readback.
 
 use crate::metal_types::prelude::*;
-use crate::metal_types::{BufferRef, CommandBufferRef};
+use crate::metal_types::{
+    BufferRef, CommandBufferRef, ComputeCommandEncoderRef, ComputePipelineState,
+};
+use objc2_metal::{MTLComputePipelineState, MTLSize};
 
 use super::{
     commit_and_wait_jpeg, dispatch_1d_pipeline, new_command_buffer, new_compute_command_encoder,
@@ -22,7 +25,39 @@ use crate::{encode::allocation as encode_allocation, Error};
 // entropy bytes: one 31-bit DC code/value, up to 63 31-bit AC code/values, and
 // a 16-bit EOB. Leave the remainder for whole-byte addressing in the shader.
 pub(in crate::compute) const JPEG_BASELINE_ENCODE_SEGMENT_BYTES: u32 = 1536;
+// Must match `JPEG_BASELINE_PREFIX_LANES` in `shaders_encode_staged.metal`,
+// which sizes the threadgroup arrays of the per-tile prefix kernels.
 const JPEG_BASELINE_PREFIX_LANES: usize = 128;
+
+/// Dispatches one `JPEG_BASELINE_PREFIX_LANES`-wide threadgroup per tile.
+fn dispatch_prefix_threadgroups(
+    encoder: &ComputeCommandEncoderRef,
+    pipeline: &ComputePipelineState,
+    tile_count: u32,
+) -> Result<(), Error> {
+    let max_threads = pipeline.maxTotalThreadsPerThreadgroup();
+    if max_threads < JPEG_BASELINE_PREFIX_LANES {
+        return Err(Error::MetalKernel {
+            message: format!(
+                "JPEG Baseline Metal prefix kernel allows {max_threads} threads per threadgroup, \
+                 needs {JPEG_BASELINE_PREFIX_LANES}"
+            ),
+        });
+    }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+        MTLSize {
+            width: tile_count as usize,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: JPEG_BASELINE_PREFIX_LANES,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
 
 fn staged_coefficient_plan(params: &[JpegBaselineEncodeParams]) -> Result<(usize, u32), Error> {
     let mut coefficient_count = 0usize;
@@ -124,18 +159,7 @@ pub(in crate::compute) fn record_baseline_entropy_passes(
     prepare.bind_buffer(3, Some(status_buffer), 0);
     prepare.bind_buffer(4, Some(params_buffer), 0);
     prepare.bind_bytes::<u32>(5, &tile_count);
-    prepare.dispatchThreadgroups_threadsPerThreadgroup(
-        objc2_metal::MTLSize {
-            width: tile_count as usize,
-            height: 1,
-            depth: 1,
-        },
-        objc2_metal::MTLSize {
-            width: JPEG_BASELINE_PREFIX_LANES,
-            height: 1,
-            depth: 1,
-        },
-    );
+    dispatch_prefix_threadgroups(&prepare, pipeline, tile_count)?;
     prepare.endEncoding();
 
     let pipeline = &runtime
@@ -160,18 +184,7 @@ pub(in crate::compute) fn record_baseline_entropy_passes(
     offset_stuffed.bind_buffer(1, Some(status_buffer), 0);
     offset_stuffed.bind_buffer(2, Some(params_buffer), 0);
     offset_stuffed.bind_bytes::<u32>(3, &tile_count);
-    offset_stuffed.dispatchThreadgroups_threadsPerThreadgroup(
-        objc2_metal::MTLSize {
-            width: tile_count as usize,
-            height: 1,
-            depth: 1,
-        },
-        objc2_metal::MTLSize {
-            width: JPEG_BASELINE_PREFIX_LANES,
-            height: 1,
-            depth: 1,
-        },
-    );
+    dispatch_prefix_threadgroups(&offset_stuffed, pipeline, tile_count)?;
     offset_stuffed.endEncoding();
 
     let pipeline = &runtime
@@ -536,4 +549,20 @@ pub(crate) fn encode_jpeg_baseline_entropy_batch_with_session(
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JPEG_BASELINE_PREFIX_LANES;
+    use crate::compute::pipeline_registry::SHADER_SOURCE;
+
+    #[test]
+    fn prefix_lane_count_matches_the_shader() {
+        let declaration =
+            format!("constant uint JPEG_BASELINE_PREFIX_LANES = {JPEG_BASELINE_PREFIX_LANES}u;");
+        assert!(
+            SHADER_SOURCE.contains(&declaration),
+            "shaders_encode_staged.metal must declare `{declaration}`"
+        );
+    }
 }

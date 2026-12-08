@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// Must match `JPEG_BASELINE_PREFIX_LANES` in `compute/encode.rs`.
 constant uint JPEG_BASELINE_PREFIX_LANES = 128u;
 
 kernel void jpeg_encode_baseline_precompute_batch(
@@ -173,6 +174,7 @@ kernel void jpeg_encode_baseline_entropy_segments_batch(
     status->entropy_len = writer.bits;
 }
 
+[[max_total_threads_per_threadgroup(JPEG_BASELINE_PREFIX_LANES)]]
 kernel void jpeg_encode_baseline_prepare_segments_batch(
     device const uchar *segments [[buffer(0)]],
     device JpegBaselineEncodeStatus *segment_status [[buffer(1)]],
@@ -465,6 +467,7 @@ kernel void jpeg_encode_baseline_count_stuffed_segments_batch(
     source_status->reserved = stuffed;
 }
 
+[[max_total_threads_per_threadgroup(JPEG_BASELINE_PREFIX_LANES)]]
 kernel void jpeg_encode_baseline_offset_stuffed_segments_batch(
     device JpegBaselineEncodeStatus *segment_status [[buffer(0)]],
     device JpegBaselineEncodeStatus *status [[buffer(1)]],

@@ -34,6 +34,50 @@ kernel void jpeg_encode_baseline_precompute_batch(
     const uint mcu_x = local_mcu % tile_params.mcus_per_row;
     const uint mcu_y = local_mcu / tile_params.mcus_per_row;
     uint block_index = 0u;
+    device int4 *mcu_destination = (device int4 *)(coefficients
+        + (coefficient_block_base + local_mcu * blocks_per_mcu) * 64u);
+    if (
+        tile_params.format != JPEG_BASELINE_ENCODE_FORMAT_GRAY8
+        && tile_params.components == 3u
+        && tile_params.max_h == 1u
+        && tile_params.max_v == 1u
+    ) {
+        // 4:4:4 RGB: every component samples the same pixels, so read and
+        // convert each pixel once, exactly as jpeg_encode_sample_block would
+        // for each component in turn.
+        thread uchar planes[3][64];
+        const uint origin_x = mcu_x * 8u;
+        const uint origin_y = mcu_y * 8u;
+        device const uchar *tile_input = input + tile_params.input_offset_bytes;
+        for (uint y = 0u; y < 8u; y++) {
+            const uint sy = min(origin_y + y, tile_params.output_height - 1u);
+            for (uint x = 0u; x < 8u; x++) {
+                const uint sx = min(origin_x + x, tile_params.output_width - 1u);
+                const uchar3 rgb = jpeg_encode_read_rgb(tile_input, tile_params, sx, sy);
+                planes[0][y * 8u + x] = rgb_to_ycbcr_component(rgb, 0u);
+                planes[1][y * 8u + x] = rgb_to_ycbcr_component(rgb, 1u);
+                planes[2][y * 8u + x] = rgb_to_ycbcr_component(rgb, 2u);
+            }
+        }
+        for (uint component = 0u; component < 3u; component++) {
+            thread int coeffs[64];
+            jpeg_encode_fdct_quantize(
+                planes[component],
+                component == 0u ? q_luma : q_chroma,
+                coeffs
+            );
+            device int4 *destination = mcu_destination + component * 16u;
+            for (uint index = 0u; index < 16u; index++) {
+                destination[index] = int4(
+                    coeffs[index * 4u],
+                    coeffs[index * 4u + 1u],
+                    coeffs[index * 4u + 2u],
+                    coeffs[index * 4u + 3u]
+                );
+            }
+        }
+        return;
+    }
     for (uint component = 0u; component < tile_params.components; component++) {
         const uint h = component_h(tile_params, component);
         const uint v = component_v(tile_params, component);

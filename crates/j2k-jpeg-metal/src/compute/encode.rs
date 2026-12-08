@@ -22,6 +22,7 @@ use crate::{encode::allocation as encode_allocation, Error};
 // entropy bytes: one 31-bit DC code/value, up to 63 31-bit AC code/values, and
 // a 16-bit EOB. Leave the remainder for whole-byte addressing in the shader.
 pub(in crate::compute) const JPEG_BASELINE_ENCODE_SEGMENT_BYTES: u32 = 1536;
+const JPEG_BASELINE_PREFIX_LANES: usize = 128;
 
 fn staged_coefficient_plan(params: &[JpegBaselineEncodeParams]) -> Result<(usize, u32), Error> {
     let mut coefficient_count = 0usize;
@@ -123,7 +124,18 @@ pub(in crate::compute) fn record_baseline_entropy_passes(
     prepare.bind_buffer(3, Some(status_buffer), 0);
     prepare.bind_buffer(4, Some(params_buffer), 0);
     prepare.bind_bytes::<u32>(5, &tile_count);
-    dispatch_1d_pipeline(&prepare, pipeline, tile_count);
+    prepare.dispatchThreadgroups_threadsPerThreadgroup(
+        objc2_metal::MTLSize {
+            width: tile_count as usize,
+            height: 1,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: JPEG_BASELINE_PREFIX_LANES,
+            height: 1,
+            depth: 1,
+        },
+    );
     prepare.endEncoding();
 
     let pipeline = &runtime
@@ -148,7 +160,18 @@ pub(in crate::compute) fn record_baseline_entropy_passes(
     offset_stuffed.bind_buffer(1, Some(status_buffer), 0);
     offset_stuffed.bind_buffer(2, Some(params_buffer), 0);
     offset_stuffed.bind_bytes::<u32>(3, &tile_count);
-    dispatch_1d_pipeline(&offset_stuffed, pipeline, tile_count);
+    offset_stuffed.dispatchThreadgroups_threadsPerThreadgroup(
+        objc2_metal::MTLSize {
+            width: tile_count as usize,
+            height: 1,
+            depth: 1,
+        },
+        objc2_metal::MTLSize {
+            width: JPEG_BASELINE_PREFIX_LANES,
+            height: 1,
+            depth: 1,
+        },
+    );
     offset_stuffed.endEncoding();
 
     let pipeline = &runtime

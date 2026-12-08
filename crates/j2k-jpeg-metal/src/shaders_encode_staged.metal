@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+constant uint JPEG_BASELINE_PREFIX_LANES = 128u;
+
 kernel void jpeg_encode_baseline_precompute_batch(
     device const uchar *input [[buffer(0)]],
     device int *coefficients [[buffer(1)]],
@@ -178,8 +180,13 @@ kernel void jpeg_encode_baseline_prepare_segments_batch(
     device JpegBaselineEncodeStatus *status [[buffer(3)]],
     constant JpegBaselineEncodeParams *params [[buffer(4)]],
     constant uint &tile_count [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
 ) {
+    threadgroup uint lane_prefix[JPEG_BASELINE_PREFIX_LANES];
+    threadgroup uint lane_failure[JPEG_BASELINE_PREFIX_LANES];
+    threadgroup uint lane_failure_code[JPEG_BASELINE_PREFIX_LANES];
+    threadgroup uint valid;
     if (gid >= tile_count) {
         return;
     }
@@ -190,37 +197,83 @@ kernel void jpeg_encode_baseline_prepare_segments_batch(
 
     constant JpegBaselineEncodeParams &tile_params = params[gid];
     device JpegBaselineEncodeStatus *tile_status = status + gid;
-    tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OK;
-    tile_status->entropy_len = 0u;
-    tile_status->detail = 0u;
-    tile_status->reserved = 0u;
+    if (lane == 0u) {
+        *tile_status = JpegBaselineEncodeStatus{JPEG_BASELINE_ENCODE_STATUS_OK, 0u, 0u, 0u};
+    }
     const uint tile_mcus = tile_params.mcus_per_row * tile_params.mcu_rows;
     if (tile_mcus == 0u) {
-        tile_status->code = JPEG_BASELINE_ENCODE_STATUS_INVALID_PARAMS;
+        if (lane == 0u) {
+            tile_status->code = JPEG_BASELINE_ENCODE_STATUS_INVALID_PARAMS;
+        }
         return;
     }
 
     if (tile_params.restart_interval_mcus == 0u) {
-        uint bit_offset = 0u;
-        for (uint local_mcu = 0u; local_mcu < tile_mcus; ++local_mcu) {
-            device JpegBaselineEncodeStatus *source_status = segment_status
-                + segment_base + local_mcu;
-            if (source_status->code != JPEG_BASELINE_ENCODE_STATUS_OK) {
-                *tile_status = *source_status;
-                return;
+        // Each lane scans a contiguous range. Scan those range totals in order
+        // before adding their offsets locally. The scan preserves MCU order.
+        const uint span = 1u + (tile_mcus - 1u) / JPEG_BASELINE_PREFIX_LANES;
+        const uint begin = lane * span;
+        const uint end = min(begin + span, tile_mcus);
+        uint bits = 0u;
+        uint failure = tile_mcus;
+        uint failure_code = JPEG_BASELINE_ENCODE_STATUS_OK;
+        for (uint mcu = begin; mcu < end; ++mcu) {
+            device JpegBaselineEncodeStatus &segment = segment_status[segment_base + mcu];
+            const uint count = segment.entropy_len;
+            if (segment.code != JPEG_BASELINE_ENCODE_STATUS_OK) {
+                failure = mcu;
+                failure_code = segment.code;
+                break;
             }
-            if (source_status->entropy_len > JPEG_BASELINE_ENCODE_SEGMENT_BYTES * 8u) {
-                tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
-                return;
+            if (count > JPEG_BASELINE_ENCODE_SEGMENT_BYTES * 8u || count > 0xffffffffu - bits) {
+                failure = mcu;
+                failure_code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
+                break;
             }
-            source_status->detail = bit_offset;
-            if (source_status->entropy_len > 0xffffffffu - bit_offset) {
-                tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
-                return;
-            }
-            bit_offset += source_status->entropy_len;
+            segment.detail = bits;
+            bits += count;
         }
-        tile_status->reserved = bit_offset;
+        lane_prefix[lane] = bits;
+        lane_failure[lane] = failure;
+        lane_failure_code[lane] = failure_code;
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+        if (lane == 0u) {
+            uint total = 0u;
+            valid = 1u;
+            for (uint i = 0u; i < JPEG_BASELINE_PREFIX_LANES; ++i) {
+                const uint count = lane_prefix[i];
+                if (count > 0xffffffffu - total) {
+                    tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
+                    valid = 0u;
+                    break;
+                }
+                if (lane_failure[i] != tile_mcus) {
+                    *tile_status = segment_status[segment_base + lane_failure[i]];
+                    tile_status->code = lane_failure_code[i];
+                    valid = 0u;
+                    break;
+                }
+                lane_prefix[i] = total;
+                total += count;
+            }
+            if (valid != 0u) {
+                tile_status->reserved = total;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid != 0u) {
+            const uint base = lane_prefix[lane];
+            if (base != 0u) {
+                for (uint mcu = begin; mcu < end; ++mcu) {
+                    segment_status[segment_base + mcu].detail += base;
+                }
+            }
+        }
+        return;
+    }
+
+    if (lane != 0u) {
         return;
     }
 
@@ -318,10 +371,22 @@ inline uchar jpeg_encode_materialize_raw_byte(
     uint total_bits
 ) {
     uint remaining = min(8u, total_bits - global_bit);
-    uint produced = 0u;
-    uchar byte = 0u;
     uint source_index = segment_index;
     uint source_bit = global_bit - segment_status[source_index].detail;
+    const uint source_bits = segment_status[source_index].entropy_len;
+    if (source_bit < source_bits && remaining <= source_bits - source_bit) {
+        device const uchar *source = segments
+            + source_index * JPEG_BASELINE_ENCODE_SEGMENT_BYTES;
+        uchar byte = jpeg_encode_read_segment_bits(source, source_bit, remaining);
+        if (remaining < 8u) {
+            const uint pad = 8u - remaining;
+            byte = uchar((ushort(byte) << pad) | ushort((1u << pad) - 1u));
+        }
+        return byte;
+    }
+
+    uint produced = 0u;
+    uchar byte = 0u;
     while (remaining > 0u && source_index < segment_end) {
         const uint source_bits = segment_status[source_index].entropy_len;
         if (source_bit >= source_bits) {
@@ -405,7 +470,8 @@ kernel void jpeg_encode_baseline_offset_stuffed_segments_batch(
     device JpegBaselineEncodeStatus *status [[buffer(1)]],
     constant JpegBaselineEncodeParams *params [[buffer(2)]],
     constant uint &tile_count [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
 ) {
     if (gid >= tile_count || params[gid].restart_interval_mcus != 0u) {
         return;
@@ -420,27 +486,60 @@ kernel void jpeg_encode_baseline_offset_stuffed_segments_batch(
         segment_base += params[tile_index].mcus_per_row * params[tile_index].mcu_rows;
     }
     const uint tile_mcus = params[gid].mcus_per_row * params[gid].mcu_rows;
-    uint output_offset = 0u;
-    for (uint local_mcu = 0u; local_mcu < tile_mcus; ++local_mcu) {
-        device JpegBaselineEncodeStatus *source_status = segment_status
-            + segment_base + local_mcu;
-        const uint bit_start = source_status->detail;
-        const uint bit_end = bit_start + source_status->entropy_len;
+    threadgroup uint lane_prefix[JPEG_BASELINE_PREFIX_LANES];
+    threadgroup uint lane_overflow[JPEG_BASELINE_PREFIX_LANES];
+    threadgroup uint valid;
+    const uint span = 1u + (tile_mcus - 1u) / JPEG_BASELINE_PREFIX_LANES;
+    const uint begin = lane * span;
+    const uint end = min(begin + span, tile_mcus);
+    uint bytes = 0u;
+    bool overflow = false;
+    for (uint mcu = begin; mcu < end; ++mcu) {
+        device JpegBaselineEncodeStatus &segment = segment_status[segment_base + mcu];
+        const uint bit_start = segment.detail;
+        const uint bit_end = bit_start + segment.entropy_len;
         const uint raw_bytes = jpeg_encode_bytes_for_bits(bit_end)
             - jpeg_encode_bytes_for_bits(bit_start);
-        const uint stuffed = source_status->reserved;
-        source_status->reserved = output_offset;
-        if (raw_bytes > 0xffffffffu - stuffed || raw_bytes + stuffed > 0xffffffffu - output_offset) {
-            tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
-            return;
+        const uint stuffed = segment.reserved;
+        if (raw_bytes > 0xffffffffu - stuffed || raw_bytes + stuffed > 0xffffffffu - bytes) {
+            overflow = true;
+            break;
         }
-        output_offset += raw_bytes + stuffed;
+        segment.reserved = bytes;
+        bytes += raw_bytes + stuffed;
     }
-    if (output_offset > params[gid].entropy_capacity) {
-        tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
-        return;
+    lane_prefix[lane] = bytes;
+    lane_overflow[lane] = overflow ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane == 0u) {
+        uint total = 0u;
+        valid = 1u;
+        for (uint i = 0u; i < JPEG_BASELINE_PREFIX_LANES; ++i) {
+            const uint count = lane_prefix[i];
+            if (lane_overflow[i] != 0u || count > 0xffffffffu - total) {
+                valid = 0u;
+                break;
+            }
+            lane_prefix[i] = total;
+            total += count;
+        }
+        if (valid == 0u || total > params[gid].entropy_capacity) {
+            valid = 0u;
+            tile_status->code = JPEG_BASELINE_ENCODE_STATUS_OVERFLOW;
+        } else {
+            tile_status->entropy_len = total;
+        }
     }
-    tile_status->entropy_len = output_offset;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid != 0u) {
+        const uint base = lane_prefix[lane];
+        if (base != 0u) {
+            for (uint mcu = begin; mcu < end; ++mcu) {
+                segment_status[segment_base + mcu].reserved += base;
+            }
+        }
+    }
 }
 
 kernel void jpeg_encode_baseline_scatter_stuffed_segments_batch(
